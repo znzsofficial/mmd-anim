@@ -1,0 +1,87 @@
+name: Verify Bullet WASM 0.5.5
+
+on:
+  push:
+    branches: [verify/bullet-wasm-055-a98bcda]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            source: 3bbd5b051a824bfa752b8ec93b34cadaaef6269b
+          - variant: candidate
+            source: a98bcdabec3632b6db38f23a1050ba87cf4703f0
+
+    steps:
+      - name: Checkout three-mmd-loader v0.9.0
+        uses: actions/checkout@v6
+        with:
+          repository: yohawing/three-mmd-loader
+          ref: refs/tags/v0.9.0
+          path: loader
+          persist-credentials: false
+
+      - name: Checkout exact mmd-anim source
+        uses: actions/checkout@v6
+        with:
+          repository: znzsofficial/mmd-anim
+          ref: ${{ matrix.source }}
+          path: loader/native/third_party/mmd-anim
+          persist-credentials: false
+
+      - name: Set up Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: 5.0.7
+          actions-cache-folder: emsdk-cache
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Build classic and module-worker variants and record provenance
+        working-directory: loader
+        shell: bash
+        env:
+          MMD_ANIM_COMMIT: ${{ matrix.source }}
+        run: |
+          loader_commit=$(git rev-parse HEAD)
+          release_pin=$(git rev-parse HEAD:native/third_party/mmd-anim)
+          mmd_anim_commit=$(git -C native/third_party/mmd-anim rev-parse HEAD)
+          test "$loader_commit" = 62ce0477088dfff5287349ca8df32260c02ef018
+          test "$release_pin" = 3bbd5b051a824bfa752b8ec93b34cadaaef6269b
+          test "$mmd_anim_commit" = "$MMD_ANIM_COMMIT"
+          node scripts/build-bullet-mmd-wasm.mjs
+          cd artifacts/mmd-anim/bullet
+          sha256sum mmd_bullet.js mmd_bullet.wasm mmd_bullet.worker.mjs mmd_bullet.worker.wasm | tee SHA256SUMS
+          {
+            printf 'loader=%s\nrelease_pin=%s\nmmd_anim=%s\n' "$loader_commit" "$release_pin" "$mmd_anim_commit"
+            printf 'runner=%s/%s\nimage=%s\nnode=' "$RUNNER_OS" "$RUNNER_ARCH" "$ImageVersion"
+            node --version
+            em++ --version
+          } | tee BUILD.txt
+
+      - name: Upload Bullet pairs and hashes
+        uses: actions/upload-artifact@v4
+        with:
+          name: bullet-055-${{ matrix.variant }}
+          path: |
+            loader/artifacts/mmd-anim/bullet/mmd_bullet.js
+            loader/artifacts/mmd-anim/bullet/mmd_bullet.wasm
+            loader/artifacts/mmd-anim/bullet/mmd_bullet.worker.mjs
+            loader/artifacts/mmd-anim/bullet/mmd_bullet.worker.wasm
+            loader/artifacts/mmd-anim/bullet/SHA256SUMS
+            loader/artifacts/mmd-anim/bullet/BUILD.txt
+          if-no-files-found: error
+          retention-days: 7
