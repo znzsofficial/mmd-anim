@@ -31,6 +31,10 @@ pub trait RuntimePhysicsBridgeExt {
         runtime: &mut RuntimeInstance,
     ) -> Result<usize, BulletError>;
 
+    /// Uses the runtime's current world pose. In split evaluation, current
+    /// sampled local motion reaches the leading FK pass even for after-physics
+    /// bones; their scheduled append/IK pass still runs after Bullet writeback.
+    /// A live tick without new sampling uses the retained runtime pose.
     fn feed_runtime_kinematic_rigidbodies(
         &mut self,
         runtime: &RuntimeInstance,
@@ -216,9 +220,12 @@ impl RuntimePhysicsBridgeExt for PmxBulletWorld {
 mod tests {
     use std::sync::Arc;
 
-    use glam::Vec3A;
-    use mmd_anim_format::PmxPartsDescriptor;
-    use mmd_anim_runtime::{BoneIndex, BoneInit, ModelArena, PhysicsMode, RuntimeInstance};
+    use glam::{Quat, Vec3A};
+    use mmd_anim_format::{PmxPartsDescriptor, export_pmx_model, import_pmx_runtime};
+    use mmd_anim_runtime::{
+        AnimationClip, BoneAnimationBinding, BoneIndex, BoneInit, ModelArena, MovableBoneKeyframe,
+        MovableBoneTrack, PhysicsMode, RuntimeInstance,
+    };
     use serde_json::json;
 
     use super::*;
@@ -226,6 +233,127 @@ mod tests {
 
     fn translation(matrix: glam::Mat4) -> Vec3A {
         Vec3A::from_vec4(matrix.w_axis)
+    }
+
+    #[test]
+    fn type0_contacts_on_the_step_that_samples_an_after_physics_bone() {
+        let descriptor: PmxPartsDescriptor = serde_json::from_value(json!({
+            "bones": [
+                {"name": "follower", "position": [0.0, 0.0, 0.0]},
+                {"name": "probe", "position": [0.0, 1.86, 0.0]}
+            ],
+            "rigidBodies": [
+                {
+                    "name": "follower", "boneIndex": 0, "shape": "sphere", "mode": "static",
+                    "size": [0.18, 0.0, 0.0], "position": [0.0, 0.45, 0.0]
+                },
+                {
+                    "name": "probe", "boneIndex": 1, "shape": "sphere", "mode": "dynamic",
+                    "size": [0.18, 0.0, 0.0], "position": [0.0, 1.86, 0.0], "mass": 1.0
+                }
+            ]
+        }))
+        .unwrap();
+        let mut model = crate::test_support::build_test_pmx_model(descriptor);
+        let clip = AnimationClip::new(vec![BoneAnimationBinding {
+            bone: BoneIndex(0),
+            track: MovableBoneTrack::from_keyframes(vec![
+                MovableBoneKeyframe::new(0, Vec3A::ZERO, Quat::IDENTITY),
+                MovableBoneKeyframe::new(10, Vec3A::Y * 0.6, Quat::IDENTITY),
+                MovableBoneKeyframe::new(30, Vec3A::Y * 1.2, Quat::IDENTITY),
+            ]),
+        }]);
+        let mut comparison = None;
+
+        // The same PMX and clip with an ordinary-phase bone is the control.
+        for after_physics in [false, true] {
+            model.skeleton.bones[0].flags.transform_after_physics = after_physics;
+            let imported = import_pmx_runtime(&export_pmx_model(&model)).unwrap();
+            assert_eq!(
+                imported.model.transform_after_physics(BoneIndex(0)),
+                after_physics
+            );
+            let mut runtime = RuntimeInstance::new(Arc::new(imported.model));
+            runtime.set_physics_mode(PhysicsMode::Live);
+            let mut bullet = build_bullet_world_from_pmx(&model).unwrap();
+            bullet.world.set_gravity([0.0; 3]).unwrap();
+            let follower = bullet.rigidbody_handles[0];
+            let probe = bullet.rigidbody_handles[1];
+
+            runtime.evaluate_clip_frame_before_physics(&clip, 0.0);
+            assert_eq!(
+                bullet
+                    .initialize_runtime_physics_bake(&mut runtime)
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                bullet.world.rigidbody_transform(follower).unwrap().position[1],
+                0.45
+            );
+            assert_eq!(
+                bullet.world.rigidbody_transform(probe).unwrap().position[1],
+                1.86
+            );
+            assert!(bullet.world.contact_points().unwrap().is_empty());
+
+            runtime.evaluate_clip_frame_before_physics(&clip, 30.0);
+            let dt = runtime.physics_tick_config().fixed_substep_seconds;
+            let report = bullet
+                .step_runtime_physics_with_runtime_clock_options(&mut runtime, dt, false)
+                .unwrap();
+            assert_eq!(report.tick.substeps, 1);
+            assert_eq!(report.kinematic_rigidbodies_fed, 1);
+            assert_eq!(report.bones_written_back, 1);
+            let follower_y = bullet.world.rigidbody_transform(follower).unwrap().position[1];
+            let probe_y = bullet.world.rigidbody_transform(probe).unwrap().position[1];
+            assert!((follower_y - 1.65).abs() < 1.0e-5);
+            assert!(
+                probe_y > 1.86,
+                "free probe did not respond on this step: {probe_y}"
+            );
+            assert!((translation(runtime.world_matrices()[1]).y - probe_y).abs() < 1.0e-5);
+            let contacts = bullet.world.contact_points().unwrap();
+            assert!(contacts.iter().any(|point| {
+                ((point.rigidbody_a == follower && point.rigidbody_b == probe)
+                    || (point.rigidbody_b == follower && point.rigidbody_a == probe))
+                    && point.distance < 0.0
+            }));
+
+            // No new animation sample, but the independent physics clock runs.
+            let held = bullet
+                .step_runtime_physics_with_runtime_clock_options(&mut runtime, dt, false)
+                .unwrap();
+            assert_eq!(held.tick.substeps, 1);
+            assert_eq!(
+                bullet.world.rigidbody_transform(follower).unwrap().position[1],
+                follower_y
+            );
+            assert!(bullet.world.rigidbody_transform(probe).unwrap().position[1] > probe_y);
+            assert!((translation(runtime.world_matrices()[0]).y - 1.2).abs() < 1.0e-5);
+
+            runtime.evaluate_clip_frame_before_physics(&clip, 10.0);
+            assert_eq!(
+                bullet
+                    .initialize_runtime_physics_bake(&mut runtime)
+                    .unwrap(),
+                2
+            );
+            let seek_y = bullet.world.rigidbody_transform(follower).unwrap().position[1];
+            assert!((seek_y - 1.05).abs() < 1.0e-5);
+            assert_eq!(
+                bullet.world.rigidbody_transform(probe).unwrap().position[1],
+                1.86
+            );
+            assert_eq!(runtime.physics_accumulator_seconds(), 0.0);
+            assert!(bullet.world.contact_points().unwrap().is_empty());
+
+            let measured = [follower_y, probe_y, seek_y];
+            if let Some(control) = comparison {
+                assert_eq!(measured, control);
+            }
+            comparison = Some(measured);
+        }
     }
 
     #[test]

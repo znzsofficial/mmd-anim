@@ -1,5 +1,6 @@
 use glam::{Quat, Vec3A};
 use mmd_anim_runtime::*;
+use std::f32::consts::PI;
 use std::sync::Arc;
 
 #[test]
@@ -70,6 +71,84 @@ fn authored_rotation_and_limits_match_full_runtime() {
                 "limit={limit:?}, base={base:?}, actual={actual:?}, expected={expected:?}"
             );
         }
+    }
+}
+
+#[test]
+fn limited_hinge_uses_the_short_step_from_the_authored_pose() {
+    let options = IkSolveOptions {
+        tolerance: 1e-5,
+        max_iterations_cap: Some(1),
+    };
+    for (start, goal, min, max, expected) in [
+        (3.12, 3.16, 0.01, 3.50, 3.16),
+        (3.16, 3.12, 0.01, 3.50, 3.12),
+        (-3.12, -3.16, -3.50, -0.01, -3.16),
+        (3.12, 3.16, -PI, PI, 3.16),
+        (3.12, 3.17, -3.13, 3.13, 3.13),
+        (-0.70, -0.85, -2.0, 0.0, -0.85),
+        (0.70, 1.25, 0.0, 2.0, 0.90),
+    ] {
+        let limit = Some(IkAngleLimit::new(
+            Vec3A::new(0.0, 0.0, min),
+            Vec3A::new(0.0, 0.0, max),
+        ));
+        let target = Quat::from_rotation_z(goal).mul_vec3a(Vec3A::X);
+        let before = Quat::from_rotation_z(start);
+        let mut link = IkLinkInit::new(BoneIndex(0));
+        link.angle_limit = limit;
+        let model = Arc::new(
+            ModelArena::new_with_ik(
+                vec![
+                    BoneInit::new(None, Vec3A::ZERO),
+                    BoneInit::new(Some(BoneIndex(0)), Vec3A::X),
+                    BoneInit::new(None, target),
+                ],
+                vec![IkSolverInit {
+                    ik_bone: BoneIndex(2),
+                    target_bone: BoneIndex(1),
+                    links: vec![link],
+                    iteration_count: 1,
+                    limit_angle: 0.2,
+                }],
+            )
+            .unwrap(),
+        );
+        let mut full = RuntimeInstance::new(model);
+        full.pose_mut().set_local_rotation(BoneIndex(0), before);
+        full.evaluate_current_pose_with_ik_options(options);
+
+        let mut primitive = IkChainSolver::new(IkChainDefinition {
+            parent_slots: vec![None, Some(0)],
+            rest_positions: vec![Vec3A::ZERO, Vec3A::X],
+            fixed_axes: vec![None; 2],
+            target_slot: 1,
+            links: vec![IkChainLinkDefinition {
+                bone_slot: 0,
+                angle_limit: limit,
+            }],
+            iteration_count: 1,
+            limit_angle: 0.2,
+        });
+        let output = primitive.solve(IkChainPoseInput {
+            parent_world_matrix: None,
+            local_position_offsets: &[Vec3A::ZERO; 2],
+            local_rotations: &[before, Quat::IDENTITY],
+            goal_position: target,
+            tolerance: options.tolerance,
+            max_iterations_cap: options.max_iterations_cap,
+        });
+        let after = full.pose().local_rotation(BoneIndex(0));
+        for after in [after, output.solved_link_rotations[0]] {
+            let tip = (before.inverse() * after).mul_vec3a(Vec3A::X);
+            let step = tip.y.atan2(tip.x);
+            assert!(
+                (step - (expected - start)).abs() < 2e-5 && step.abs() <= 0.200001,
+                "{start} -> {goal} in [{min}, {max}]: step {step}"
+            );
+        }
+        let distance = 2.0 * ((goal - expected).abs() * 0.5).sin();
+        assert!((output.final_distance - distance).abs() < 2e-5);
     }
 }
 

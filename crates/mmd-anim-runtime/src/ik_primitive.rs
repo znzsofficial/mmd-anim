@@ -1,6 +1,8 @@
 //! Stateless single-chain CCD on a host-resolved pose. For Append dependencies,
 //! transform layers and retained IK history, use [`crate::RuntimeInstance`].
 
+use std::f32::consts::{PI, TAU};
+
 use glam::{Mat4, Quat, Vec3A};
 
 use crate::IkAngleLimit;
@@ -872,6 +874,14 @@ fn solve_limited_axes_link_step_with_fixed_axis(
     };
     for (i, v) in angles.iter_mut().enumerate() {
         let (lo, hi) = limit_axis_bounds(input.limits, i);
+        if single_axis == Some(i) {
+            if let Some(continuous) =
+                continuous_hinge_angle(*v, current_la, i, lo, hi, input.limit_angle)
+            {
+                *v = continuous;
+                continue;
+            }
+        }
         if *v < lo {
             let r = 2.0 * lo - *v;
             *v = if reflect && r <= hi { r } else { lo };
@@ -897,6 +907,45 @@ fn solve_limited_axes_link_step_with_fixed_axis(
     } else {
         (basis * q * basis.inverse() * base.inverse()).normalize()
     };
+}
+
+fn continuous_hinge_angle(
+    angle: f32,
+    current: Quat,
+    axis: usize,
+    lower: f32,
+    upper: f32,
+    limit: f32,
+) -> Option<f32> {
+    let budget = if limit > 0.0 { limit.min(PI) } else { PI };
+    if lower >= -PI && upper <= PI && angle.abs() < PI - budget {
+        return None;
+    }
+    let along = current.to_array()[axis];
+    if along * along + current.w * current.w < 1.0 - 1e-5 {
+        return None;
+    }
+    let midpoint = (lower + upper) * 0.5;
+    let twist = 2.0 * mmd_atan2(along, current.w);
+    let start = angle_near(twist, midpoint);
+    if start < lower - 1e-6 || start > upper + 1e-6 {
+        return None;
+    }
+    // atan2 reports a principal angle. Lift it next to the input pose before
+    // checking the stops; a wrapped value can seem to be at the opposite stop.
+    let next = angle_near(angle, start);
+    if next == angle {
+        return None;
+    }
+    if upper - lower >= TAU {
+        Some(angle_near(angle, midpoint))
+    } else {
+        Some(next.clamp(lower, upper))
+    }
+}
+
+fn angle_near(angle: f32, reference: f32) -> f32 {
+    angle + TAU * ((reference - angle) / TAU).round()
 }
 
 pub(crate) fn limit_axis_bounds(limits: IkAngleLimit, axis_index: usize) -> (f32, f32) {
